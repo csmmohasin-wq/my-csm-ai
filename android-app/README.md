@@ -25,15 +25,9 @@ gradle assembleDebug
 
 ## Firebase and GitHub setup
 
-Create the Firebase project and Android app (`com.dearsamiya.mychat`), enable **Authentication → Google**, create a Firestore database, and register the app signing certificate SHA-1 in Firebase/Google Cloud. Google sign-in also requires an OAuth Web client ID. For APKs built by GitHub Actions, use a stable app signing keystore so its SHA-1 remains registered between builds:
+Create the Firebase project and Android app (`com.dearsamiya.mychat`), enable **Authentication → Google**, and create a Firestore database. Google sign-in also requires an OAuth Web client ID. Enable billing for Cloud Functions (Blaze plan) and create a service account with permission to deploy Firebase Functions and Firestore rules, create/write Secret Manager secrets, read Secret Manager versions, and manage Android app SHA certificates. This typically means Secret Manager Admin, Secret Manager Secret Accessor, and Firebase app-management permissions.
 
-```sh
-keytool -genkeypair -v -keystore csm-ai-signing.jks -keyalg RSA -keysize 2048 -validity 10000 -alias csm-ai-chat
-keytool -list -v -keystore csm-ai-signing.jks -alias csm-ai-chat
-base64 -w0 csm-ai-signing.jks
-```
-
-Register the keystore's SHA-1 fingerprint in Firebase/Google Cloud. Enable billing for Cloud Functions (Blaze plan) and create a service account with permission to deploy Firebase Functions, Firestore rules, and Secret Manager secrets.
+On the first authenticated Android build, GitHub Actions creates a stable signing keystore and stores its encrypted bundle as `csm-ai-android-signing` in Google Cloud Secret Manager in the same Firebase project (not Firestore). Later builds reuse the same key, and the workflow registers its SHA-1 fingerprint with the Firebase Android app. Do not delete or rotate that Secret Manager secret; doing so changes the app signing identity. Without `FIREBASE_SERVICE_ACCOUNT_JSON`, the workflow can compile a debug APK but cannot provision stable signing or Google sign-in SHA registration.
 
 Add these **GitHub repository Actions secrets**:
 
@@ -46,12 +40,8 @@ Add these **GitHub repository Actions secrets**:
 | `GOOGLE_WEB_CLIENT_ID` | OAuth Web client ID for Google sign-in |
 | `WORKER_URL` | One to three HTTPS `*.workers.dev` origins, one per line. The backend tries each in order if an earlier Worker fails. |
 | `WORKER_PASSWORD` | The Worker's server-side access password |
-| `ANDROID_KEYSTORE_BASE64` | Base64 output of the stable app signing keystore |
-| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
-| `ANDROID_KEY_ALIAS` | Signing key alias (for example `csm-ai-chat`) |
-| `ANDROID_KEY_PASSWORD` | Signing key password |
 
-Push or manually run **Deploy Firebase backend** after saving these secrets. It deploys Firestore rules and Cloud Functions, and stores the Worker credentials in Firebase Secret Manager. The APK build workflow injects the public Firebase client configuration at build time. Never put the service-account JSON or Worker password in source code or the APK.
+Push or manually run **Deploy Firebase backend** after saving these secrets. It deploys Firestore rules and Cloud Functions, and stores the Worker credentials in Firebase Secret Manager. The APK build workflow injects the public Firebase client configuration at build time and manages the signing key in Secret Manager. Never put the service-account JSON, Worker password, or signing key in source code or the APK.
 
 For Worker failover, enter the primary URL first and up to two backup URLs on separate lines in the `WORKER_URL` secret. All configured Workers must accept the same `WORKER_PASSWORD`. Login, network, HTTP, malformed, or empty-reply failures cause the backend to try the next URL; requests stop at the first valid reply. Each attempt may take up to 35 seconds, so the chat call allows up to 120 seconds for all three Workers. A timeout may mean a Worker completed generation without returning its response, so a backup attempt can create another upstream request.
 
