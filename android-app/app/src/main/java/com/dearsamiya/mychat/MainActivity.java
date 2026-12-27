@@ -60,6 +60,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
@@ -480,7 +481,8 @@ public final class MainActivity extends Activity {
         payload.put("said", said.substring(0, Math.min(said.length(), 4000)));
         payload.put("history", safeHistoryList(incoming.optJSONArray("history")));
         payload.put("maxReplyChars", Math.min(maxReplyLength, 1000));
-        FirebaseBackend.functions().getHttpsCallable("generateReply").call(payload)
+        FirebaseBackend.functions().getHttpsCallable("generateReply")
+                .withTimeout(120, TimeUnit.SECONDS).call(payload)
                 .addOnSuccessListener(result -> {
                     Map<?, ?> response = (Map<?, ?>) result.getData();
                     String reply = String.valueOf(response.get("reply")).trim();

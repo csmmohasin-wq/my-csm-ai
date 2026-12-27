@@ -11,6 +11,7 @@ const {
   creditsForCharacters,
   initialCreditsForNewAccount
 } = require("./creditMath");
+const { generateReplyWithFailover } = require("./workerClient");
 
 initializeApp();
 
@@ -85,59 +86,6 @@ async function requireAdmin(user) {
   return snapshot.data();
 }
 
-function workerEndpoint() {
-  const endpoint = new URL(WORKER_URL.value());
-  if (endpoint.protocol !== "https:" || !endpoint.hostname.toLowerCase().endsWith(".workers.dev")
-      || endpoint.username || endpoint.password || endpoint.search || endpoint.hash
-      || (endpoint.pathname !== "/" && endpoint.pathname !== "")) {
-    throw new Error("Worker URL must be a plain HTTPS *.workers.dev origin.");
-  }
-  return endpoint.origin;
-}
-
-async function getWorkerSession() {
-  const endpoint = workerEndpoint();
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "login", password: WORKER_PASSWORD.value() }),
-    signal: AbortSignal.timeout(15000)
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || typeof result.sessionToken !== "string"
-      || !result.sessionToken || !Number.isFinite(result.expiresIn)) {
-    throw new Error(result.error || `Worker login failed (HTTP ${response.status}).`);
-  }
-  return result.sessionToken;
-}
-
-async function askWorker(chat, maxReplyChars) {
-  const endpoint = workerEndpoint();
-  const sessionToken = await getWorkerSession();
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      type: "cat",
-      source: "twostrangers",
-      sessionToken,
-      said: chat.said,
-      history: chat.history,
-      firstAutoReply: false
-    }),
-    signal: AbortSignal.timeout(30000)
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.error) {
-    throw new Error(result.error || `Worker request failed (HTTP ${response.status}).`);
-  }
-  const reply = typeof result.reply === "string"
-    ? Array.from(result.reply.trim()).slice(0, maxReplyChars).join("")
-    : "";
-  if (!reply) throw new Error("Worker returned an empty reply.");
-  return reply;
-}
-
 exports.getAccount = onCall(async (request) => {
   const user = requireUser(request);
   const profile = await ensureProfile(user);
@@ -196,7 +144,7 @@ exports.requestCredits = onCall(async (request) => {
 });
 
 exports.generateReply = onCall(
-  { secrets: [WORKER_URL, WORKER_PASSWORD], timeoutSeconds: 60 },
+  { secrets: [WORKER_URL, WORKER_PASSWORD], timeoutSeconds: 120 },
   async (request) => {
     const user = requireUser(request);
     let chat;
@@ -248,7 +196,12 @@ exports.generateReply = onCall(
     });
 
     try {
-      const reply = await askWorker(chat, allowedReplyChars);
+      const reply = await generateReplyWithFailover({
+        workerUrls: WORKER_URL.value(),
+        password: WORKER_PASSWORD.value(),
+        chat,
+        maxReplyChars: allowedReplyChars
+      });
       const creditsUsed = creditsForCharacters(inputChars + Array.from(reply).length);
       const remainingCredits = await db.runTransaction(async (transaction) => {
         const userSnapshot = await transaction.get(userRef);
@@ -290,7 +243,11 @@ exports.generateReply = onCall(
         }
       });
       if (error instanceof HttpsError) throw error;
-      console.error("AI generation failed", { uid: user.uid, message: error.message });
+      console.error("AI generation failed", {
+        uid: user.uid,
+        message: error.message,
+        workerFailures: error.workerFailures
+      });
       throw new HttpsError("unavailable", "AI reply failed. Reserved credits were returned.");
     }
   }

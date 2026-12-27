@@ -58,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -480,7 +481,8 @@ public final class FloatingChatService extends Service {
                 int maxLength = preferences.getInt("max_reply_length", 500);
                 payload.put("maxReplyChars", Math.min(maxLength, 1000));
                 Map<?, ?> result = (Map<?, ?>) Tasks.await(FirebaseFunctions.getInstance()
-                        .getHttpsCallable("generateReply").call(payload)).getData();
+                        .getHttpsCallable("generateReply").withTimeout(120, TimeUnit.SECONDS)
+                        .call(payload)).getData();
                 String reply = String.valueOf(result.get("reply")).trim();
                 creditBalance = ((Number) result.get("remainingCredits")).intValue();
                 int delay = preferences.getInt("reply_delay", 900);
