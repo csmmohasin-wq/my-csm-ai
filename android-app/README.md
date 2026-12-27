@@ -21,6 +21,12 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. GitHub 
 4. Start a chat on the page, then enable **Auto Reply**. Auto Reply starts off and only handles new incoming messages.
 5. **Send replies automatically** is off by default; enable it only if you want replies sent without reviewing them first.
 
+## Floating window and About
+
+Tap **Window** in the app header and allow **Display over other apps** when Android asks. The compact floating browser stays above other apps while its foreground notification is active. Drag the title bar to move it, use the lower-right corner to resize, **□** to maximize/restore, and **—** to minimize to a draggable bubble. Tap the bubble to restore the browser; **×** closes floating mode. The floating controls include Worker settings, Auto Reply, reply delay, reply-length limit, typing animation, and manual/automatic send.
+
+The app header credits **dearsamiya**. The **About** page links to the developer profile and project/contact page on GitHub; no personal email address is published by this app.
+
 The app only allows the chat domains already used by the extension. It uses an origin-restricted Android WebView message listener and does not expose the Worker session token to page JavaScript. The password is sent to the Worker for sign-in and is not saved; the session token stays in memory and is cleared when the app closes. Chat text and recent context are sent to the configured Worker when a reply is requested.
 
-This first version must remain open in the foreground while chatting. Site markup, account state, or site rules may change and prevent detection or sending; verify the flow in a test chat before relying on it. If the secure WebView bridge is unavailable, update Android System WebView rather than enabling an unrestricted JavaScript bridge.
+Site markup, account state, or site rules may change and prevent detection or sending; verify the flow in a test chat before relying on it. If the secure WebView bridge is unavailable, update Android System WebView rather than enabling an unrestricted JavaScript bridge.

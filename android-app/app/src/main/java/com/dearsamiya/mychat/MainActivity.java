@@ -3,6 +3,7 @@ package com.dearsamiya.mychat;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -10,6 +11,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -87,6 +89,7 @@ public final class MainActivity extends Activity {
     private int replyDelayMs = DEFAULT_REPLY_DELAY_MS;
     private int maxReplyLength = DEFAULT_MAX_REPLY_LENGTH;
     private boolean bridgeAvailable;
+    private boolean pendingOverlayLaunch;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -179,13 +182,27 @@ public final class MainActivity extends Activity {
 
         LinearLayout titleGroup = new LinearLayout(this);
         titleGroup.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("CSM AI", 18, 0xFF17152B, true);
+        TextView title = text("CSM AI · dearsamiya", 16, 0xFF17152B, true);
         statusView = text("Ready", 10, 0xFF77758B, false);
         statusView.setMaxLines(1);
         statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titleGroup.addView(title);
         titleGroup.addView(statusView);
         bar.addView(titleGroup, new LinearLayout.LayoutParams(0, -2, 1));
+
+        Button floating = actionButton("Window", false);
+        floating.setTextSize(12);
+        floating.setPadding(dp(8), 0, dp(8), 0);
+        bar.addView(floating, new LinearLayout.LayoutParams(-2, dp(40)));
+        floating.setOnClickListener(view -> openFloatingWindow());
+
+        Button about = actionButton("About", false);
+        about.setTextSize(12);
+        about.setPadding(dp(8), 0, dp(8), 0);
+        LinearLayout.LayoutParams aboutParams = new LinearLayout.LayoutParams(-2, dp(40));
+        aboutParams.leftMargin = dp(6);
+        bar.addView(about, aboutParams);
+        about.setOnClickListener(view -> showAbout());
 
         siteView = text("Opening chat…", 12, 0xFF55536A, false);
         siteView.setGravity(Gravity.CENTER);
@@ -431,6 +448,34 @@ public final class MainActivity extends Activity {
         close.setOnClickListener(view -> dialog.dismiss());
         heading.addView(close, new LinearLayout.LayoutParams(dp(36), dp(36)));
         sheet.addView(heading);
+        View dragHandle = heading;
+        dragHandle.setOnTouchListener(new View.OnTouchListener() {
+            private float initialX;
+            private float initialY;
+            private int windowX;
+            private int windowY;
+
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                Window current = dialog.getWindow();
+                if (current == null) return false;
+                android.view.WindowManager.LayoutParams params = current.getAttributes();
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    initialX = event.getRawX();
+                    initialY = event.getRawY();
+                    windowX = params.x;
+                    windowY = params.y;
+                    return true;
+                }
+                if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    params.x = windowX + Math.round(event.getRawX() - initialX);
+                    params.y = windowY + Math.round(event.getRawY() - initialY);
+                    current.setAttributes(params);
+                    return true;
+                }
+                return event.getActionMasked() == MotionEvent.ACTION_UP;
+            }
+        });
         TextView intro = text("Open the chat here, connect your Worker, and choose how replies are handled.",
                 13, 0xFF77758B, false);
         intro.setPadding(0, dp(5), 0, dp(16));
@@ -538,14 +583,105 @@ public final class MainActivity extends Activity {
             window.setBackgroundDrawableResource(android.R.color.transparent);
             window.setDimAmount(0.35f);
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            window.setGravity(Gravity.BOTTOM);
+            window.setLayout(Math.min(dp(380), getResources().getDisplayMetrics().widthPixels - dp(32)),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
+            window.setGravity(Gravity.CENTER);
             window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         dialog.show();
         window = dialog.getWindow();
         if (window != null) {
-            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setLayout(Math.min(dp(380), getResources().getDisplayMetrics().widthPixels - dp(32)),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
+        }
+    }
+
+    private void openFloatingWindow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            pendingOverlayLaunch = true;
+            setStatus("Allow Display over other apps to use the floating window.");
+            Intent permissionIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivityForResult(permissionIntent, 401);
+            return;
+        }
+        startFloatingService();
+    }
+
+    private void startFloatingService() {
+        pendingOverlayLaunch = false;
+        Intent service = new Intent(this, FloatingChatService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(service);
+        else startService(service);
+        setStatus("Floating chat window opened. Drag its title bar to move it.");
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 401 && pendingOverlayLaunch) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+                startFloatingService();
+            } else {
+                pendingOverlayLaunch = false;
+                setStatus("Floating window permission was not granted.");
+            }
+        }
+    }
+
+    private void showAbout() {
+        Dialog dialog = new Dialog(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(24), dp(22), dp(24), dp(24));
+        panel.setBackground(background(Color.WHITE, dp(24), 0));
+
+        TextView heading = text("About CSM AI Chat", 21, 0xFF17152B, true);
+        panel.addView(heading);
+        TextView credit = text("Built by dearsamiya", 15, 0xFF514493, true);
+        credit.setPadding(0, dp(10), 0, dp(8));
+        panel.addView(credit);
+        TextView details = text("A mobile chat companion with a movable floating browser window and AI reply controls.",
+                14, 0xFF77758B, false);
+        panel.addView(details);
+
+        Button profile = actionButton("Developer profile · GitHub", false);
+        LinearLayout.LayoutParams profileParams = matchWidth(dp(48));
+        profileParams.topMargin = dp(18);
+        panel.addView(profile, profileParams);
+        profile.setOnClickListener(view -> openExternal("https://github.com/dearsamiya"));
+
+        Button source = actionButton("Project and contact · GitHub", false);
+        LinearLayout.LayoutParams sourceParams = matchWidth(dp(48));
+        sourceParams.topMargin = dp(8);
+        panel.addView(source, sourceParams);
+        source.setOnClickListener(view -> openExternal("https://github.com/dearsamiya/my-chat-ai"));
+
+        Button close = actionButton("Close", true);
+        LinearLayout.LayoutParams closeParams = matchWidth(dp(48));
+        closeParams.topMargin = dp(8);
+        panel.addView(close, closeParams);
+        close.setOnClickListener(view -> dialog.dismiss());
+
+        dialog.setContentView(panel);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setGravity(Gravity.CENTER);
+        }
+        dialog.show();
+        window = dialog.getWindow();
+        if (window != null) {
+            window.setLayout(Math.min(dp(360), getResources().getDisplayMetrics().widthPixels - dp(32)),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void openExternal(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (android.content.ActivityNotFoundException exception) {
+            setStatus("Could not open the link on this device.");
         }
     }
 
