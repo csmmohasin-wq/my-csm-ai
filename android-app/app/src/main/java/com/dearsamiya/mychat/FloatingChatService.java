@@ -875,6 +875,16 @@ public final class FloatingChatService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null) {
+            String token = intent.getStringExtra("worker_session_token");
+            long expiry = intent.getLongExtra("worker_session_expiry", 0L);
+            if (token != null && !token.isEmpty() && expiry > System.currentTimeMillis()) {
+                sessionToken = token;
+                sessionExpiresAt = expiry;
+                if (connectButton != null) connectButton.setText("Worker connected");
+                postStatus("Worker session connected.");
+            }
+        }
         return START_NOT_STICKY;
     }
 

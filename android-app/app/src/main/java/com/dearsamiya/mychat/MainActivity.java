@@ -611,6 +611,10 @@ public final class MainActivity extends Activity {
     private void startFloatingService() {
         pendingOverlayLaunch = false;
         Intent service = new Intent(this, FloatingChatService.class);
+        if (hasSession()) {
+            service.putExtra("worker_session_token", sessionToken);
+            service.putExtra("worker_session_expiry", sessionExpiresAt);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(service);
         else startService(service);
         setStatus("Floating chat window opened. Drag its title bar to move it.");
