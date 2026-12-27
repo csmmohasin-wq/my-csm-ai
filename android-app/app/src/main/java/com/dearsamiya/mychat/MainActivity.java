@@ -44,6 +44,7 @@ import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.GoogleAuthProvider;
 import com.google.firebase.firestore.FirebaseFirestore;
 import com.google.firebase.firestore.ListenerRegistration;
+import com.google.firebase.functions.HttpsCallableOptions;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -480,7 +481,8 @@ public final class MainActivity extends Activity {
         payload.put("said", said.substring(0, Math.min(said.length(), 4000)));
         payload.put("history", safeHistoryList(incoming.optJSONArray("history")));
         payload.put("maxReplyChars", Math.min(maxReplyLength, 1000));
-        FirebaseBackend.functions().getHttpsCallable("generateReply").call(payload)
+        FirebaseBackend.functions().getHttpsCallable("generateReply",
+                new HttpsCallableOptions.Builder().setTimeout(120_000).build()).call(payload)
                 .addOnSuccessListener(result -> {
                     Map<?, ?> response = (Map<?, ?>) result.getData();
                     String reply = String.valueOf(response.get("reply")).trim();

@@ -44,7 +44,7 @@ Add these **GitHub repository Actions secrets**:
 | `FIREBASE_API_KEY` | Firebase Android app API key |
 | `FIREBASE_APP_ID` | Firebase Android app ID |
 | `GOOGLE_WEB_CLIENT_ID` | OAuth Web client ID for Google sign-in |
-| `WORKER_URL` | HTTPS URL of the existing Cloudflare Worker |
+| `WORKER_URL` | One to three HTTPS `*.workers.dev` origins, one per line. The backend tries each in order if an earlier Worker fails. |
 | `WORKER_PASSWORD` | The Worker's server-side access password |
 | `ANDROID_KEYSTORE_BASE64` | Base64 output of the stable app signing keystore |
 | `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
@@ -52,6 +52,8 @@ Add these **GitHub repository Actions secrets**:
 | `ANDROID_KEY_PASSWORD` | Signing key password |
 
 Push or manually run **Deploy Firebase backend** after saving these secrets. It deploys Firestore rules and Cloud Functions, and stores the Worker credentials in Firebase Secret Manager. The APK build workflow injects the public Firebase client configuration at build time. Never put the service-account JSON or Worker password in source code or the APK.
+
+For Worker failover, enter the primary URL first and up to two backup URLs on separate lines in the `WORKER_URL` secret. All configured Workers must accept the same `WORKER_PASSWORD`. Login, network, HTTP, malformed, or empty-reply failures cause the backend to try the next URL; requests stop at the first valid reply. Each attempt may take up to 35 seconds, so the chat call allows up to 120 seconds for all three Workers. A timeout may mean a Worker completed generation without returning its response, so a backup attempt can create another upstream request.
 
 The configured admin is `csm.mohasin@gmail.com`. Automatic initial 1,000-credit grants are on by default and can be toggled from the admin panel. Admins can review one pending request per user (approval adds 1,000 credits), adjust credits, enable/disable users, and inspect recent activity. Turning off automatic grants does not alter credits for existing accounts. AI usage is charged at one app credit per four Unicode characters of sent and returned text. The backend reserves against each user's available balance, caps the reply to the affordable length, and reconciles the final charge after a successful reply.
 

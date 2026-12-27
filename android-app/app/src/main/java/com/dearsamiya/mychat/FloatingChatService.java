@@ -41,6 +41,7 @@ import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.firestore.FirebaseFirestore;
 import com.google.firebase.firestore.ListenerRegistration;
 import com.google.firebase.functions.FirebaseFunctions;
+import com.google.firebase.functions.HttpsCallableOptions;
 import com.google.android.gms.tasks.Tasks;
 
 import org.json.JSONArray;
@@ -480,7 +481,9 @@ public final class FloatingChatService extends Service {
                 int maxLength = preferences.getInt("max_reply_length", 500);
                 payload.put("maxReplyChars", Math.min(maxLength, 1000));
                 Map<?, ?> result = (Map<?, ?>) Tasks.await(FirebaseFunctions.getInstance()
-                        .getHttpsCallable("generateReply").call(payload)).getData();
+                        .getHttpsCallable("generateReply",
+                                new HttpsCallableOptions.Builder().setTimeout(120_000).build())
+                        .call(payload)).getData();
                 String reply = String.valueOf(result.get("reply")).trim();
                 creditBalance = ((Number) result.get("remainingCredits")).intValue();
                 int delay = preferences.getInt("reply_delay", 900);
