@@ -1,0 +1,9 @@
+android-app/.gradle/
+android-app/local.properties
+android-app/app/build/
+android-app/app/google-services.json
+functions/node_modules/
+functions/.secret.local
+.firebase/
+*.jks
+*.keystore

@@ -1,0 +1,69 @@
+name: Deploy Firebase backend
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "firebase.json"
+      - "firestore.rules"
+      - "functions/**"
+      - ".github/workflows/firebase-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools@16.0.1
+
+      - name: Check backend
+        working-directory: functions
+        run: |
+          npm ci
+          npm test
+
+      - name: Store Worker secrets
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_PASSWORD: ${{ secrets.WORKER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_PROJECT_ID"
+          test -n "$WORKER_URL"
+          test -n "$WORKER_PASSWORD"
+          umask 077
+          printf '%s' "$WORKER_URL" > "$RUNNER_TEMP/worker_url"
+          printf '%s' "$WORKER_PASSWORD" > "$RUNNER_TEMP/worker_password"
+          trap 'rm -f "$RUNNER_TEMP/worker_url" "$RUNNER_TEMP/worker_password"' EXIT
+          firebase functions:secrets:set WORKER_URL \
+            --data-file "$RUNNER_TEMP/worker_url" \
+            --project "$FIREBASE_PROJECT_ID" --non-interactive --force
+          firebase functions:secrets:set WORKER_PASSWORD \
+            --data-file "$RUNNER_TEMP/worker_password" \
+            --project "$FIREBASE_PROJECT_ID" --non-interactive --force
+
+      - name: Deploy Firestore rules and functions
+        env:
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+        run: |
+          firebase deploy --only firestore:rules,functions \
+            --project "$FIREBASE_PROJECT_ID" --non-interactive

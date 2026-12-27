@@ -35,6 +35,16 @@ import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import com.google.android.gms.auth.api.signin.GoogleSignIn;
+import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+import com.google.android.gms.common.api.ApiException;
+import com.google.firebase.auth.AuthCredential;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.GoogleAuthProvider;
+import com.google.firebase.firestore.FirebaseFirestore;
+import com.google.firebase.firestore.ListenerRegistration;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -42,21 +52,19 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Locale;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
     private static final String CHAT_URL = "https://twostrangers.bd/";
     private static final String PREFS = "csm_ai_settings";
-    private static final String KEY_WORKER_URL = "worker_url";
     private static final String KEY_AUTO_SEND = "auto_send";
     private static final String KEY_SLOW_TYPING = "slow_typing";
     private static final String KEY_REPLY_DELAY = "reply_delay";
@@ -74,17 +82,23 @@ public final class MainActivity extends Activity {
             "https://twostrengersbd.com", "https://www.twostrengersbd.com"
     ));
 
-    private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor();
     private SharedPreferences preferences;
+    private FirebaseAuth firebaseAuth;
+    private GoogleSignInClient googleSignInClient;
+    private ListenerRegistration accountListener;
+    private ListenerRegistration creditRequestListener;
     private FrameLayout root;
     private WebView webView;
     private TextView statusView;
     private TextView dialogStatusView;
     private TextView siteView;
+    private TextView creditsView;
+    private Button requestCreditsButton;
     private Dialog settingsDialog;
-    private volatile String workerUrl = "";
-    private volatile String sessionToken = "";
-    private volatile long sessionExpiresAt;
+    private int creditBalance;
+    private boolean creditRequestPending;
+    private String userRole = "user";
+    private String userEmail = "";
     private volatile boolean autoReplyEnabled;
     private volatile boolean autoSendEnabled;
     private volatile boolean slowTypingEnabled;
@@ -99,14 +113,148 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         preferences = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        workerUrl = preferences.getString(KEY_WORKER_URL, "");
         autoSendEnabled = preferences.getBoolean(KEY_AUTO_SEND, false);
         slowTypingEnabled = preferences.getBoolean(KEY_SLOW_TYPING, true);
         replyDelayMs = preferences.getInt(KEY_REPLY_DELAY, DEFAULT_REPLY_DELAY_MS);
         maxReplyLength = preferences.getInt(KEY_MAX_REPLY_LENGTH, DEFAULT_MAX_REPLY_LENGTH);
         typingSpeedMs = preferences.getInt(KEY_TYPING_SPEED_MS, DEFAULT_TYPING_SPEED_MS);
-        buildBrowser();
-        loadChatPage();
+        if (!FirebaseBackend.initialize(this)
+                || BuildConfig.GOOGLE_WEB_CLIENT_ID.isEmpty()) {
+            showFirebaseSetupMessage();
+            return;
+        }
+        firebaseAuth = FirebaseAuth.getInstance();
+        GoogleSignInOptions signInOptions = new GoogleSignInOptions.Builder(
+                GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestEmail()
+                .requestIdToken(BuildConfig.GOOGLE_WEB_CLIENT_ID)
+                .build();
+        googleSignInClient = GoogleSignIn.getClient(this, signInOptions);
+        if (firebaseAuth.getCurrentUser() == null) showSignInScreen();
+        else loadAccount();
+    }
+
+    private void showFirebaseSetupMessage() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(28), dp(28), dp(28), dp(28));
+        panel.addView(text("Firebase setup required", 22, 0xFF17152B, true));
+        TextView details = text("Add the Firebase Android app values and Google Web client ID to the GitHub Actions secrets, then build the APK again.",
+                14, 0xFF77758B, false);
+        details.setGravity(Gravity.CENTER);
+        details.setPadding(0, dp(12), 0, 0);
+        panel.addView(details);
+        setContentView(panel);
+    }
+
+    private void showSignInScreen() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(28), dp(28), dp(28), dp(28));
+        panel.addView(text("CSM AI Chat", 26, 0xFF17152B, true));
+        TextView message = text("Sign in with Google to use your AI credits.", 15, 0xFF77758B, false);
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(0, dp(10), 0, dp(20));
+        panel.addView(message);
+        Button signIn = actionButton("Sign in with Google", true);
+        panel.addView(signIn, matchWidth(dp(52)));
+        signIn.setOnClickListener(view -> {
+            Intent intent = googleSignInClient.getSignInIntent();
+            startActivityForResult(intent, 902);
+        });
+        Button retry = actionButton("Retry account connection", false);
+        LinearLayout.LayoutParams retryParams = matchWidth(dp(48));
+        retryParams.topMargin = dp(10);
+        panel.addView(retry, retryParams);
+        retry.setOnClickListener(view -> loadAccount());
+        setContentView(panel);
+    }
+
+    private void loadAccount() {
+        if (firebaseAuth == null || firebaseAuth.getCurrentUser() == null) {
+            showSignInScreen();
+            return;
+        }
+        setContentView(text("Connecting to your Firebase account…", 16, 0xFF514493, true));
+        FirebaseBackend.functions().getHttpsCallable("getAccount").call(new HashMap<>())
+                .addOnSuccessListener(result -> {
+                    Map<?, ?> profile = (Map<?, ?>) result.getData();
+                    if (!Boolean.TRUE.equals(profile.get("enabled"))) {
+                        showDisabledAccount();
+                        return;
+                    }
+                    userEmail = String.valueOf(profile.get("email"));
+                    userRole = String.valueOf(profile.get("role"));
+                    Object credits = profile.get("credits");
+                    creditBalance = credits instanceof Number ? ((Number) credits).intValue() : 0;
+                    Object creditRequest = profile.get("creditRequest");
+                    creditRequestPending = creditRequest instanceof Map
+                            && "pending".equals(((Map<?, ?>) creditRequest).get("status"));
+                    listenForAccountChanges();
+                    buildBrowser();
+                    loadChatPage();
+                    if (getIntent().getBooleanExtra("open_controls", false)) {
+                        getIntent().removeExtra("open_controls");
+                        showSettings();
+                    }
+                })
+                .addOnFailureListener(error -> {
+                    showSignInScreen();
+                    android.widget.Toast.makeText(this,
+                            "Account connection failed: " + safeMessage(error),
+                            android.widget.Toast.LENGTH_LONG).show();
+                });
+    }
+
+    private void showDisabledAccount() {
+        autoReplyEnabled = false;
+        setPageEnabled(false);
+        destroyBrowser();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(28), dp(28), dp(28), dp(28));
+        panel.addView(text("Account disabled", 22, 0xFFB3261E, true));
+        panel.addView(text("Contact the app admin if you think this is a mistake.",
+                14, 0xFF77758B, false));
+        Button signOut = actionButton("Sign out", false);
+        panel.addView(signOut, matchWidth(dp(48)));
+        signOut.setOnClickListener(view -> signOut());
+        setContentView(panel);
+    }
+
+    private void signOut() {
+        stopService(new Intent(this, FloatingChatService.class));
+        destroyBrowser();
+        if (accountListener != null) {
+            accountListener.remove();
+            accountListener = null;
+        }
+        if (creditRequestListener != null) {
+            creditRequestListener.remove();
+            creditRequestListener = null;
+        }
+        if (firebaseAuth != null) firebaseAuth.signOut();
+        if (googleSignInClient != null) googleSignInClient.signOut();
+        autoReplyEnabled = false;
+        showSignInScreen();
+    }
+
+    private void destroyBrowser() {
+        if (settingsDialog != null && settingsDialog.isShowing()) settingsDialog.dismiss();
+        if (webView != null) {
+            webView.stopLoading();
+            webView.destroy();
+            webView = null;
+        }
+        root = null;
+        statusView = null;
+        dialogStatusView = null;
+        siteView = null;
+        creditsView = null;
+        requestCreditsButton = null;
     }
 
     private void buildBrowser() {
@@ -306,12 +454,19 @@ public final class MainActivity extends Activity {
 
     private void handleIncoming(JSONObject incoming) {
         if (!autoReplyEnabled || !bridgeAvailable) return;
-        if (sessionToken.isEmpty() || System.currentTimeMillis() >= sessionExpiresAt) {
-            sessionToken = "";
+        if (firebaseAuth == null || firebaseAuth.getCurrentUser() == null) {
             runOnUiThread(() -> {
                 autoReplyEnabled = false;
                 setPageEnabled(false);
-                setStatus("Worker session expired. Sign in again from the AI menu.");
+                setStatus("Sign in with Google to use AI replies.");
+            });
+            return;
+        }
+        if (creditBalance <= 0) {
+            runOnUiThread(() -> {
+                autoReplyEnabled = false;
+                setPageEnabled(false);
+                setStatus("No credits remain. Request more credits from admin.");
             });
             return;
         }
@@ -320,54 +475,47 @@ public final class MainActivity extends Activity {
         final String said = incoming.optString("said").trim();
         if (said.isEmpty() || messageId.isEmpty()) return;
 
-        runOnUiThread(() -> setStatus("Incoming message detected. Asking your AI Worker…"));
-        workerExecutor.execute(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("type", "cat");
-                payload.put("source", "twostrangers");
-                payload.put("sessionToken", sessionToken);
-                payload.put("said", said.substring(0, Math.min(said.length(), 4000)));
-                payload.put("firstAutoReply", false);
-                JSONArray history = incoming.optJSONArray("history");
-                payload.put("history", history == null ? new JSONArray() : safeHistory(history));
-                JSONObject response = postWorker(workerUrl, payload);
-                String reply = response.optString("reply").trim();
-                if (reply.isEmpty()) throw new WorkerException("Worker returned an empty reply.");
-                runOnUiThread(() -> applyReply(chatId, messageId, reply));
-            } catch (Exception exception) {
-                runOnUiThread(() -> {
-                    webView.evaluateJavascript("window.CSMChat && window.CSMChat.releaseBusy()", null);
-                    String error = safeMessage(exception);
-                    String normalizedError = error.toLowerCase(Locale.ROOT);
-                    if (normalizedError.contains("session")
-                            && (normalizedError.contains("invalid") || normalizedError.contains("expired"))) {
-                        sessionToken = "";
-                        autoReplyEnabled = false;
-                        setPageEnabled(false);
+        setStatus("Incoming message detected. Asking your AI…");
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("said", said.substring(0, Math.min(said.length(), 4000)));
+        payload.put("history", safeHistoryList(incoming.optJSONArray("history")));
+        payload.put("maxReplyChars", Math.min(maxReplyLength, 1000));
+        FirebaseBackend.functions().getHttpsCallable("generateReply").call(payload)
+                .addOnSuccessListener(result -> {
+                    Map<?, ?> response = (Map<?, ?>) result.getData();
+                    String reply = String.valueOf(response.get("reply")).trim();
+                    creditBalance = ((Number) response.get("remainingCredits")).intValue();
+                    if (creditsView != null) {
+                        creditsView.setText(userEmail + " · " + creditBalance + " app credits");
                     }
-                    setStatus("AI reply failed: " + error);
+                    updateCreditRequestButton();
+                    if (reply.isEmpty()) {
+                        webView.evaluateJavascript("window.CSMChat && window.CSMChat.releaseBusy()", null);
+                        setStatus("AI returned an empty reply.");
+                        return;
+                    }
+                    applyReply(chatId, messageId, reply);
+                })
+                .addOnFailureListener(error -> {
+                    webView.evaluateJavascript("window.CSMChat && window.CSMChat.releaseBusy()", null);
+                    setStatus("AI reply failed: " + safeMessage(error));
+                    refreshAccount();
                 });
-            }
-        });
     }
 
-    private JSONArray safeHistory(JSONArray input) {
-        JSONArray output = new JSONArray();
+    private List<Map<String, String>> safeHistoryList(JSONArray input) {
+        List<Map<String, String>> output = new ArrayList<>();
+        if (input == null) return output;
         int start = Math.max(0, input.length() - 14);
         for (int index = start; index < input.length(); index++) {
             JSONObject item = input.optJSONObject(index);
             if (item == null) continue;
-            String text = item.optString("t").trim();
-            if (text.isEmpty()) continue;
-            JSONObject safe = new JSONObject();
-            try {
-                safe.put("r", "assistant".equals(item.optString("r")) ? "assistant" : "user");
-                safe.put("t", text.substring(0, Math.min(text.length(), 600)));
-                output.put(safe);
-            } catch (JSONException ignored) {
-                // The values above are JSON primitives and cannot fail to serialize.
-            }
+            String value = item.optString("t").trim();
+            if (value.isEmpty()) continue;
+            Map<String, String> entry = new HashMap<>();
+            entry.put("r", "assistant".equals(item.optString("r")) ? "assistant" : "user");
+            entry.put("t", value.substring(0, Math.min(value.length(), 600)));
+            output.add(entry);
         }
         return output;
     }
@@ -385,47 +533,6 @@ public final class MainActivity extends Activity {
                 + replyDelayMs + "," + typingSpeedMs + ")";
         webView.evaluateJavascript(script, null);
         setStatus("AI reply received. Preparing it in the chat…");
-    }
-
-    private JSONObject postWorker(String endpoint, JSONObject payload) throws Exception {
-        URL url = new URL(endpoint);
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(30000);
-        connection.setInstanceFollowRedirects(false);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-        try {
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(body);
-            }
-            int status = connection.getResponseCode();
-            InputStream responseStream = status >= 200 && status < 300
-                    ? connection.getInputStream() : connection.getErrorStream();
-            StringBuilder responseBody = new StringBuilder();
-            if (responseStream != null) {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(responseStream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) responseBody.append(line);
-                }
-            }
-            JSONObject result;
-            try {
-                result = new JSONObject(responseBody.toString());
-            } catch (JSONException exception) {
-                throw new WorkerException("Worker returned an invalid response (HTTP " + status + ").");
-            }
-            if (status < 200 || status >= 300) {
-                throw new WorkerException(result.optString("error", "Worker returned HTTP " + status + "."));
-            }
-            if (result.has("error")) throw new WorkerException(result.optString("error"));
-            return result;
-        } finally {
-            connection.disconnect();
-        }
     }
 
     private void showSettings() {
@@ -481,7 +588,7 @@ public final class MainActivity extends Activity {
                 return event.getActionMasked() == MotionEvent.ACTION_UP;
             }
         });
-        TextView intro = text("Open the chat here, connect your Worker, and choose how replies are handled.",
+        TextView intro = text("Use your Firebase account and remaining app credits to control AI replies.",
                 13, 0xFF77758B, false);
         intro.setPadding(0, dp(5), 0, dp(16));
         sheet.addView(intro);
@@ -496,7 +603,7 @@ public final class MainActivity extends Activity {
         autoReply.setOnCheckedChangeListener((button, checked) -> {
             if (checked && !hasSession()) {
                 button.setChecked(false);
-                setStatus("Sign in to your Worker before turning on Auto Reply.");
+                setStatus("Sign in and make sure you have credits before turning on Auto Reply.");
                 return;
             }
             if (checked && !bridgeAvailable) {
@@ -547,29 +654,38 @@ public final class MainActivity extends Activity {
                     preferences.edit().putInt(KEY_MAX_REPLY_LENGTH, maxReplyLength).apply();
                 }, 16);
 
-        TextView workerLabel = text("AI WORKER", 11, 0xFF77758B, true);
-        workerLabel.setPadding(0, dp(17), 0, dp(8));
-        sheet.addView(workerLabel);
-        EditText endpoint = input("https://your-worker.workers.dev", false);
-        endpoint.setText(workerUrl);
-        sheet.addView(endpoint, matchWidth(dp(52)));
-        EditText password = input("Worker access password", true);
-        LinearLayout.LayoutParams passwordParams = matchWidth(dp(52));
-        passwordParams.topMargin = dp(9);
-        sheet.addView(password, passwordParams);
+        TextView account = text(userEmail + " · " + creditBalance + " app credits",
+                13, 0xFF514493, true);
+        account.setPadding(0, dp(16), 0, dp(4));
+        sheet.addView(account);
+        creditsView = account;
 
-        Button connect = actionButton(hasSession() ? "Reconnect Worker" : "Connect Worker", true);
-        LinearLayout.LayoutParams connectParams = matchWidth(dp(50));
-        connectParams.topMargin = dp(12);
-        sheet.addView(connect, connectParams);
-        connect.setOnClickListener(view -> connectWorker(endpoint.getText().toString(),
-                password.getText().toString(), connect, password));
+        Button requestCredits = actionButton("Request 1,000 credits", creditBalance <= 0);
+        LinearLayout.LayoutParams requestParams = matchWidth(dp(48));
+        requestParams.topMargin = dp(8);
+        sheet.addView(requestCredits, requestParams);
+        requestCredits.setEnabled(creditBalance <= 0);
+        requestCreditsButton = requestCredits;
+        updateCreditRequestButton();
+        if ("admin".equals(userRole)) requestCredits.setVisibility(View.GONE);
+        requestCredits.setOnClickListener(view -> requestCredits());
 
-        Button test = actionButton("Test Worker reply", false);
-        LinearLayout.LayoutParams testParams = matchWidth(dp(48));
-        testParams.topMargin = dp(8);
-        sheet.addView(test, testParams);
-        test.setOnClickListener(view -> testWorker());
+        if ("admin".equals(userRole)) {
+            Button admin = actionButton("Admin panel", true);
+            LinearLayout.LayoutParams adminParams = matchWidth(dp(48));
+            adminParams.topMargin = dp(8);
+            sheet.addView(admin, adminParams);
+            admin.setOnClickListener(view -> showAdminPanel());
+        }
+
+        Button signOutButton = actionButton("Sign out · " + userEmail, false);
+        LinearLayout.LayoutParams signOutParams = matchWidth(dp(48));
+        signOutParams.topMargin = dp(8);
+        sheet.addView(signOutButton, signOutParams);
+        signOutButton.setOnClickListener(view -> {
+            dialog.dismiss();
+            signOut();
+        });
 
         Button openSite = actionButton("Open / reload chat site", false);
         LinearLayout.LayoutParams siteParams = matchWidth(dp(48));
@@ -580,7 +696,7 @@ public final class MainActivity extends Activity {
             dialog.dismiss();
         });
 
-        TextView footer = text("Your password is used only to sign in. The session stays in memory and is cleared when the app closes.",
+        TextView footer = text("Worker credentials stay on the Firebase backend. Recent chat context is sent there only when an AI reply is requested.",
                 11, 0xFF89879A, false);
         footer.setPadding(0, dp(15), 0, 0);
         sheet.addView(footer);
@@ -607,6 +723,266 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void requestCredits() {
+        FirebaseBackend.functions().getHttpsCallable("requestCredits").call(new HashMap<>())
+                .addOnSuccessListener(result -> {
+                    creditRequestPending = true;
+                    updateCreditRequestButton();
+                    setStatus("Credit request sent to admin for review.");
+                })
+                .addOnFailureListener(error -> setStatus("Could not request credits: " + safeMessage(error)));
+    }
+
+    private void refreshAccount() {
+        FirebaseBackend.functions().getHttpsCallable("getAccount").call(new HashMap<>())
+                .addOnSuccessListener(result -> {
+                    Map<?, ?> profile = (Map<?, ?>) result.getData();
+                    if (!Boolean.TRUE.equals(profile.get("enabled"))) {
+                        autoReplyEnabled = false;
+                        showDisabledAccount();
+                        return;
+                    }
+                    creditBalance = ((Number) profile.get("credits")).intValue();
+                    if (creditsView != null) {
+                        creditsView.setText(userEmail + " · " + creditBalance + " app credits");
+                    }
+                    updateCreditRequestButton();
+                });
+    }
+
+    private void listenForAccountChanges() {
+        if (accountListener != null || firebaseAuth == null
+                || firebaseAuth.getCurrentUser() == null) return;
+        String uid = firebaseAuth.getCurrentUser().getUid();
+        accountListener = FirebaseFirestore.getInstance().collection("users").document(uid)
+                .addSnapshotListener((snapshot, error) -> {
+                    if (error != null || snapshot == null || !snapshot.exists()) return;
+                    if (Boolean.FALSE.equals(snapshot.getBoolean("enabled"))) {
+                        autoReplyEnabled = false;
+                        showDisabledAccount();
+                        return;
+                    }
+                    Long credits = snapshot.getLong("credits");
+                    creditBalance = credits == null ? 0 : credits.intValue();
+                    if (creditsView != null) {
+                        creditsView.setText(userEmail + " · " + creditBalance + " app credits");
+                    }
+                    updateCreditRequestButton();
+                });
+        creditRequestListener = FirebaseFirestore.getInstance().collection("creditRequests").document(uid)
+                .addSnapshotListener((snapshot, error) -> {
+                    if (error != null) return;
+                    creditRequestPending = snapshot != null && snapshot.exists()
+                            && "pending".equals(snapshot.getString("status"));
+                    updateCreditRequestButton();
+                });
+    }
+
+    private void updateCreditRequestButton() {
+        if (requestCreditsButton == null) return;
+        boolean canRequest = creditBalance <= 0 && !creditRequestPending;
+        requestCreditsButton.setEnabled(canRequest);
+        requestCreditsButton.setText(creditBalance > 0 ? "Credit request available at zero balance"
+                : creditRequestPending ? "Credit request pending admin approval" : "Request 1,000 credits");
+    }
+
+    private void showAdminPanel() {
+        Dialog dialog = new Dialog(this);
+        dialog.setContentView(text("Loading admin dashboard…", 15, 0xFF514493, true));
+        dialog.show();
+        FirebaseBackend.functions().getHttpsCallable("adminDashboard").call(new HashMap<>())
+                .addOnSuccessListener(result -> {
+                    Map<?, ?> dashboard = (Map<?, ?>) result.getData();
+                    renderAdminDashboard(dialog, dashboard);
+                })
+                .addOnFailureListener(error -> {
+                    dialog.dismiss();
+                    setStatus("Could not load admin dashboard: " + safeMessage(error));
+                });
+    }
+
+    private void renderAdminDashboard(Dialog dialog, Map<?, ?> dashboard) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(18), dp(16), dp(18), dp(18));
+        panel.setBackground(background(Color.WHITE, dp(22), 0));
+        panel.addView(text("Admin panel", 22, 0xFF17152B, true));
+
+        Switch autoGrant = new Switch(this);
+        autoGrant.setText("Automatically give new users 1,000 credits");
+        autoGrant.setChecked(Boolean.TRUE.equals(dashboard.get("autoGrantInitialCredits")));
+        panel.addView(autoGrant);
+        autoGrant.setOnCheckedChangeListener((button, enabled) -> {
+            Map<String, Object> data = new HashMap<>();
+            data.put("action", "setAutoGrant");
+            data.put("enabled", enabled);
+            callAdminAction(data, ignored -> setStatus(enabled
+                    ? "Automatic initial credits are on." : "Automatic initial credits are off."));
+        });
+
+        addAdminSection(panel, "Admin account");
+        addAdminUserRow(panel, userEmail, creditBalance + " app credits",
+                "Adjust balance", () -> {
+                    dialog.dismiss();
+                    promptCreditAdjustment(firebaseAuth.getCurrentUser().getUid(), userEmail);
+                }, "Refresh", () -> {
+                    dialog.dismiss();
+                    showAdminPanel();
+                });
+
+        addAdminSection(panel, "Pending credit requests");
+        List<?> requests = dashboard.get("requests") instanceof List
+                ? (List<?>) dashboard.get("requests") : new ArrayList<>();
+        if (requests.isEmpty()) panel.addView(text("No pending requests.", 13, 0xFF77758B, false));
+        for (Object item : requests) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> creditRequest = (Map<?, ?>) item;
+            String uid = String.valueOf(creditRequest.get("uid"));
+            String email = String.valueOf(creditRequest.get("email"));
+            addAdminUserRow(panel, email, "Credit request", "Approve", () -> {
+                Map<String, Object> action = adminUserAction("approveRequest", uid);
+                callAdminAction(action, ignored -> {
+                    dialog.dismiss();
+                    showAdminPanel();
+                });
+            }, "Reject", () -> {
+                Map<String, Object> action = adminUserAction("rejectRequest", uid);
+                callAdminAction(action, ignored -> {
+                    dialog.dismiss();
+                    showAdminPanel();
+                });
+            });
+        }
+
+        addAdminSection(panel, "Users");
+        List<?> users = dashboard.get("users") instanceof List
+                ? (List<?>) dashboard.get("users") : new ArrayList<>();
+        for (Object item : users) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> profile = (Map<?, ?>) item;
+            if ("admin".equals(profile.get("role"))) continue;
+            String uid = String.valueOf(profile.get("uid"));
+            String email = String.valueOf(profile.get("email"));
+            int credits = profile.get("credits") instanceof Number
+                    ? ((Number) profile.get("credits")).intValue() : 0;
+            boolean enabled = !Boolean.FALSE.equals(profile.get("enabled"));
+            addAdminUserRow(panel, email, credits + " credits · "
+                            + (enabled ? "enabled" : "disabled"),
+                    enabled ? "Disable" : "Enable", () -> {
+                        Map<String, Object> action = adminUserAction("setEnabled", uid);
+                        action.put("enabled", !enabled);
+                        callAdminAction(action, ignored -> {
+                            dialog.dismiss();
+                            showAdminPanel();
+                        });
+                    }, "Adjust", () -> {
+                        dialog.dismiss();
+                        promptCreditAdjustment(uid, email);
+                    });
+        }
+
+        addAdminSection(panel, "Recent activity");
+        List<?> usage = dashboard.get("usage") instanceof List
+                ? (List<?>) dashboard.get("usage") : new ArrayList<>();
+        for (Object item : usage) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> entry = (Map<?, ?>) item;
+            Object detailsValue = entry.get("details");
+            String details = detailsValue instanceof Map
+                    ? " · " + ((Map<?, ?>) detailsValue).toString() : "";
+            String summary;
+            if (entry.containsKey("creditsUsed")) {
+                summary = String.valueOf(entry.get("creditsUsed")) + " credits · "
+                        + String.valueOf(entry.get("status")) + " · "
+                        + String.valueOf(entry.get("inputChars")) + " input chars";
+            } else {
+                summary = String.valueOf(entry.get("action")) + details;
+            }
+            panel.addView(text(String.valueOf(entry.get("email")) + " · " + summary,
+                    11, 0xFF77758B, false));
+        }
+
+        Button close = actionButton("Close", false);
+        LinearLayout.LayoutParams closeParams = matchWidth(dp(46));
+        closeParams.topMargin = dp(12);
+        panel.addView(close, closeParams);
+        close.setOnClickListener(view -> dialog.dismiss());
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        dialog.setContentView(scroll);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setLayout(Math.min(dp(420), getResources().getDisplayMetrics().widthPixels - dp(24)),
+                    (int) (getResources().getDisplayMetrics().heightPixels * 0.85f));
+        }
+    }
+
+    private void addAdminSection(LinearLayout panel, String title) {
+        TextView heading = text(title, 15, 0xFF514493, true);
+        heading.setPadding(0, dp(14), 0, dp(6));
+        panel.addView(heading);
+    }
+
+    private void addAdminUserRow(LinearLayout panel, String title, String detail,
+                                 String firstAction, Runnable firstClick,
+                                 String secondAction, Runnable secondClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        row.setBackground(background(0xFFF8F7FC, dp(12), 0));
+        LinearLayout.LayoutParams params = matchWidth(-2);
+        params.topMargin = dp(5);
+        panel.addView(row, params);
+        row.addView(text(title, 12, 0xFF26243B, true));
+        row.addView(text(detail, 11, 0xFF77758B, false));
+        LinearLayout actions = new LinearLayout(this);
+        Button first = actionButton(firstAction, true);
+        Button second = actionButton(secondAction, false);
+        actions.addView(first, new LinearLayout.LayoutParams(0, dp(42), 1));
+        LinearLayout.LayoutParams secondParams = new LinearLayout.LayoutParams(0, dp(42), 1);
+        secondParams.leftMargin = dp(6);
+        actions.addView(second, secondParams);
+        row.addView(actions);
+        first.setOnClickListener(view -> firstClick.run());
+        second.setOnClickListener(view -> secondClick.run());
+    }
+
+    private Map<String, Object> adminUserAction(String action, String uid) {
+        Map<String, Object> data = new HashMap<>();
+        data.put("action", action);
+        data.put("targetUid", uid);
+        return data;
+    }
+
+    private void promptCreditAdjustment(String uid, String email) {
+        EditText amount = input("Signed amount, e.g. 500 or -200", false);
+        amount.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Adjust credits for " + email)
+                .setView(amount)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (dialog, which) -> {
+                    try {
+                        int adjustment = Integer.parseInt(amount.getText().toString().trim());
+                        Map<String, Object> action = adminUserAction("adjustCredits", uid);
+                        action.put("amount", adjustment);
+                        callAdminAction(action, ignored -> showAdminPanel());
+                    } catch (NumberFormatException error) {
+                        setStatus("Enter a valid whole-number credit adjustment.");
+                    }
+                })
+                .show();
+    }
+
+    private void callAdminAction(Map<String, Object> data, Consumer<Object> onSuccess) {
+        FirebaseBackend.functions().getHttpsCallable("adminAction").call(data)
+                .addOnSuccessListener(result -> onSuccess.accept(result.getData()))
+                .addOnFailureListener(error ->
+                        setStatus("Admin action failed: " + safeMessage(error)));
+    }
+
     private void minimizeToFloatingWindow() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             pendingOverlayLaunch = true;
@@ -625,10 +1001,6 @@ public final class MainActivity extends Activity {
     private void startFloatingService() {
         pendingOverlayLaunch = false;
         Intent service = new Intent(this, FloatingChatService.class);
-        if (hasSession()) {
-            service.putExtra("worker_session_token", sessionToken);
-            service.putExtra("worker_session_expiry", sessionExpiresAt);
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(service);
         else startService(service);
         setStatus("Floating chat window opened. Drag its title bar to move it.");
@@ -637,6 +1009,32 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 902) {
+            if (resultCode != RESULT_OK) {
+                setContentView(text("Google sign-in was cancelled.", 14, 0xFF77758B, false));
+                showSignInScreen();
+                return;
+            }
+
+            try {
+                String idToken = GoogleSignIn.getSignedInAccountFromIntent(data)
+                        .getResult(ApiException.class).getIdToken();
+                AuthCredential credential = GoogleAuthProvider.getCredential(idToken, null);
+                firebaseAuth.signInWithCredential(credential)
+                        .addOnSuccessListener(result -> loadAccount())
+                        .addOnFailureListener(error -> {
+                            showSignInScreen();
+                            android.widget.Toast.makeText(this,
+                                    "Google sign-in failed: " + safeMessage(error),
+                                    android.widget.Toast.LENGTH_LONG).show();
+                        });
+            } catch (ApiException exception) {
+                showSignInScreen();
+                android.widget.Toast.makeText(this,
+                        "Google sign-in failed: " + safeMessage(exception),
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+        }
         if (requestCode == 401 && pendingOverlayLaunch) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
                 startFloatingService();
@@ -646,6 +1044,16 @@ public final class MainActivity extends Activity {
                 suppressAutoFloat = false;
                 setStatus("Floating window permission was not granted.");
             }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent.getBooleanExtra("open_controls", false) && root != null) {
+            intent.removeExtra("open_controls");
+            showSettings();
         }
     }
 
@@ -730,81 +1138,13 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void connectWorker(String inputUrl, String password, Button button, EditText passwordInput) {
-        final String normalized = normalizeWorkerUrl(inputUrl);
-        if (normalized == null) {
-            setStatus("Enter a valid HTTPS *.workers.dev URL.");
-            return;
-        }
-        if (password == null || password.isEmpty()) {
-            setStatus("Enter your Worker access password.");
-            return;
-        }
-        button.setEnabled(false);
-        button.setText("Connecting…");
-        setStatus("Signing in to your AI Worker…");
-        workerExecutor.execute(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("type", "login");
-                payload.put("password", password);
-                JSONObject result = postWorker(normalized, payload);
-                String token = result.optString("sessionToken");
-                long expiresIn = result.optLong("expiresIn");
-                if (token.isEmpty() || expiresIn <= 0) {
-                    throw new WorkerException("Worker did not return a valid login session.");
-                }
-                sessionToken = token;
-                sessionExpiresAt = System.currentTimeMillis() + expiresIn * 1000;
-                workerUrl = normalized;
-                preferences.edit().putString(KEY_WORKER_URL, normalized).apply();
-                runOnUiThread(() -> {
-                    passwordInput.setText("");
-                    button.setText("Worker connected");
-                    button.setEnabled(true);
-                    setStatus("Worker connected. Turn on Auto Reply when you're ready.");
-                });
-            } catch (Exception exception) {
-                runOnUiThread(() -> {
-                    button.setText("Connect Worker");
-                    button.setEnabled(true);
-                    setStatus("Worker sign-in failed: " + safeMessage(exception));
-                });
-            }
-        });
-    }
-
-    private void testWorker() {
-        if (!hasSession()) {
-            setStatus("Connect your Worker first.");
-            return;
-        }
-        workerExecutor.execute(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("type", "cat");
-                payload.put("source", "twostrangers");
-                payload.put("sessionToken", sessionToken);
-                payload.put("history", new JSONArray());
-                payload.put("firstAutoReply", false);
-                payload.put("said", "Hi");
-                JSONObject result = postWorker(workerUrl, payload);
-                String reply = result.optString("reply").trim();
-                if (reply.isEmpty()) throw new WorkerException("Worker returned an empty reply.");
-                runOnUiThread(() -> setStatus("Worker test succeeded: " + reply));
-            } catch (Exception exception) {
-                runOnUiThread(() -> setStatus("Worker test failed: " + safeMessage(exception)));
-            }
-        });
-    }
-
     private void setPageEnabled(boolean enabled) {
         if (webView == null) return;
         webView.evaluateJavascript("window.CSMChat && window.CSMChat.setEnabled(" + enabled + ")", null);
     }
 
     private boolean hasSession() {
-        return !sessionToken.isEmpty() && System.currentTimeMillis() < sessionExpiresAt;
+        return firebaseAuth != null && firebaseAuth.getCurrentUser() != null && creditBalance > 0;
     }
 
     private void setStatus(String value) {
@@ -823,23 +1163,6 @@ public final class MainActivity extends Activity {
             if (host.equalsIgnoreCase(uri.getHost())) return true;
         }
         return false;
-    }
-
-    private String normalizeWorkerUrl(String value) {
-        try {
-            Uri uri = Uri.parse(value.trim());
-            String host = uri.getHost();
-            if (!"https".equals(uri.getScheme()) || host == null
-                    || !host.toLowerCase().endsWith(".workers.dev")
-                    || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
-                    || (uri.getPort() != -1 && uri.getPort() != 443)
-                    || (uri.getPath() != null && !uri.getPath().isEmpty() && !"/".equals(uri.getPath()))) {
-                return null;
-            }
-            return "https://" + host.toLowerCase();
-        } catch (RuntimeException exception) {
-            return null;
-        }
     }
 
     private Switch addSwitch(LinearLayout parent, String title, String detail, boolean checked) {
@@ -930,7 +1253,6 @@ public final class MainActivity extends Activity {
         } else {
             edit.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                     | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-            edit.setText(workerUrl);
         }
         return edit;
     }
@@ -988,14 +1310,9 @@ public final class MainActivity extends Activity {
             webView.stopLoading();
             webView.destroy();
         }
-        workerExecutor.shutdownNow();
-        sessionToken = "";
+        if (accountListener != null) accountListener.remove();
+        if (creditRequestListener != null) creditRequestListener.remove();
         super.onDestroy();
     }
 
-    private static final class WorkerException extends Exception {
-        WorkerException(String message) {
-            super(message);
-        }
-    }
 }

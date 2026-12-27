@@ -26,7 +26,6 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -38,6 +37,12 @@ import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.firestore.FirebaseFirestore;
+import com.google.firebase.firestore.ListenerRegistration;
+import com.google.firebase.functions.FirebaseFunctions;
+import com.google.android.gms.tasks.Tasks;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -45,11 +50,12 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -78,11 +84,11 @@ public final class FloatingChatService extends Service {
     private View minimizedBubble;
     private WebView webView;
     private TextView statusView;
+    private TextView accountInfoView;
+    private ListenerRegistration accountListener;
     private Switch autoReplySwitch;
     private Switch settingsAutoReplySwitch;
-    private String workerUrl = "";
-    private volatile String sessionToken = "";
-    private volatile long sessionExpiresAt;
+    private volatile int creditBalance;
     private volatile boolean autoReply;
     private volatile boolean autoSend;
     private volatile boolean slowTyping;
@@ -93,15 +99,15 @@ public final class FloatingChatService extends Service {
     private View pageView;
     private View settingsView;
     private View aboutView;
-    private EditText workerUrlInput;
-    private EditText passwordInput;
-    private Button connectButton;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        if (!FirebaseBackend.initialize(this)) {
+            stopSelf();
+            return;
+        }
         preferences = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        workerUrl = preferences.getString("worker_url", "");
         autoSend = preferences.getBoolean("auto_send", false);
         slowTyping = preferences.getBoolean("slow_typing", true);
         typingSpeedMs = preferences.getInt("typing_speed_ms", 70);
@@ -114,6 +120,7 @@ public final class FloatingChatService extends Service {
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         buildFloatingWindow();
         windowManager.addView(windowRoot, windowParams);
+        loadAccountCredits();
         webView.loadUrl(CHAT_URL);
     }
 
@@ -308,28 +315,21 @@ public final class FloatingChatService extends Service {
                 Math.max(0, (preferences.getInt("max_reply_length", 500) - 100) / 25),
                 16, true);
 
-        TextView workerLabel = text("CLOUDFLARE WORKER", 11, 0xFF77758B, true);
-        workerLabel.setPadding(0, dp(12), 0, dp(5));
-        panel.addView(workerLabel);
-        workerUrlInput = editText("https://your-worker.workers.dev", false);
-        workerUrlInput.setText(workerUrl);
-        panel.addView(workerUrlInput, new LinearLayout.LayoutParams(-1, dp(48)));
-        passwordInput = editText("Worker access password", true);
-        LinearLayout.LayoutParams passwordParams = new LinearLayout.LayoutParams(-1, dp(48));
-        passwordParams.topMargin = dp(6);
-        panel.addView(passwordInput, passwordParams);
-
-        connectButton = actionButton("Connect Worker", true);
-        LinearLayout.LayoutParams connectParams = new LinearLayout.LayoutParams(-1, dp(46));
-        connectParams.topMargin = dp(8);
-        panel.addView(connectButton, connectParams);
-        connectButton.setOnClickListener(view -> connectWorker());
-
-        Button test = actionButton("Test Worker reply", false);
-        LinearLayout.LayoutParams testParams = new LinearLayout.LayoutParams(-1, dp(44));
-        testParams.topMargin = dp(6);
-        panel.addView(test, testParams);
-        test.setOnClickListener(view -> testWorker());
+        String accountEmail = FirebaseAuth.getInstance().getCurrentUser() == null
+                ? "Not signed in" : FirebaseAuth.getInstance().getCurrentUser().getEmail();
+        accountInfoView = text(accountEmail + " · " + creditBalance + " app credits",
+                12, 0xFF514493, true);
+        panel.addView(accountInfoView);
+        Button account = actionButton("Open account and admin controls", true);
+        LinearLayout.LayoutParams accountParams = new LinearLayout.LayoutParams(-1, dp(46));
+        accountParams.topMargin = dp(8);
+        panel.addView(account, accountParams);
+        account.setOnClickListener(view -> {
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.putExtra("open_controls", true);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(intent);
+        });
 
         Button about = actionButton("About and contacts", false);
         LinearLayout.LayoutParams aboutParams = new LinearLayout.LayoutParams(-1, dp(44));
@@ -381,6 +381,16 @@ public final class FloatingChatService extends Service {
             } catch (android.content.ActivityNotFoundException exception) {
                 setStatus("Could not open this contact link.");
             }
+        });
+    }
+
+    private void updateAccountLabel() {
+        if (accountInfoView == null) return;
+        accountInfoView.post(() -> {
+            FirebaseAuth auth = FirebaseAuth.getInstance();
+            String email = auth.getCurrentUser() == null ? "Not signed in"
+            : auth.getCurrentUser().getEmail();
+            accountInfoView.setText(email + " · " + creditBalance + " app credits");
         });
     }
 
@@ -446,9 +456,14 @@ public final class FloatingChatService extends Service {
 
     private void handleIncoming(JSONObject incoming) {
         if (!autoReply || !bridgeAvailable) return;
-        if (sessionToken.isEmpty() || System.currentTimeMillis() >= sessionExpiresAt) {
-            sessionToken = "";
-            postStatus("Worker session expired. Sign in again.");
+        if (FirebaseAuth.getInstance().getCurrentUser() == null) {
+            postStatus("Sign in with Google before using AI replies.");
+            setAutoReply(false);
+            return;
+        }
+
+        if (creditBalance <= 0) {
+            postStatus("No credits remain. Request more credits from admin.");
             setAutoReply(false);
             return;
         }
@@ -456,23 +471,23 @@ public final class FloatingChatService extends Service {
         String messageId = incoming.optString("id");
         String said = incoming.optString("said").trim();
         if (said.isEmpty() || messageId.isEmpty()) return;
-        postStatus("Incoming message. Asking your Worker…");
+        postStatus("Incoming message. Asking your AI…");
         network.execute(() -> {
             try {
-                JSONObject payload = new JSONObject();
-                payload.put("type", "cat");
-                payload.put("source", "twostrangers");
-                payload.put("sessionToken", sessionToken);
+                Map<String, Object> payload = new HashMap<>();
                 payload.put("said", said.substring(0, Math.min(said.length(), 4000)));
-                payload.put("firstAutoReply", false);
-                payload.put("history", safeHistory(incoming.optJSONArray("history")));
-                String reply = postWorker(workerUrl, payload).optString("reply").trim();
-                if (reply.isEmpty()) throw new WorkerException("Worker returned an empty reply.");
+                payload.put("history", safeHistoryList(incoming.optJSONArray("history")));
                 int maxLength = preferences.getInt("max_reply_length", 500);
-                String limited = reply.substring(0, Math.min(reply.length(), maxLength));
+                payload.put("maxReplyChars", Math.min(maxLength, 1000));
+                Map<?, ?> result = (Map<?, ?>) Tasks.await(FirebaseFunctions.getInstance()
+                        .getHttpsCallable("generateReply").call(payload)).getData();
+                String reply = String.valueOf(result.get("reply")).trim();
+                creditBalance = ((Number) result.get("remainingCredits")).intValue();
                 int delay = preferences.getInt("reply_delay", 900);
-                postToPage(chatId, messageId, limited, delay);
-                postStatus("AI reply received. Preparing it in the chat…");
+                postToPage(chatId, messageId,
+                        reply.substring(0, Math.min(reply.length(), maxLength)), delay);
+                updateAccountLabel();
+                postStatus("AI reply ready · " + creditBalance + " credits left.");
             } catch (Exception exception) {
                 webView.post(() -> webView.evaluateJavascript(
                         "window.CSMChat && window.CSMChat.releaseBusy()", null));
@@ -481,22 +496,44 @@ public final class FloatingChatService extends Service {
         });
     }
 
-    private JSONArray safeHistory(JSONArray input) {
-        JSONArray output = new JSONArray();
+    private void loadAccountCredits() {
+        if (FirebaseAuth.getInstance().getCurrentUser() == null) {
+            postStatus("Sign in with Google to use AI replies.");
+            return;
+        }
+        String uid = FirebaseAuth.getInstance().getCurrentUser().getUid();
+        accountListener = FirebaseFirestore.getInstance().collection("users").document(uid)
+                .addSnapshotListener((snapshot, error) -> {
+                    if (error != null) {
+                        postStatus("Could not refresh account credits.");
+                        return;
+                    }
+                    if (snapshot == null || !snapshot.exists()) return;
+                    if (Boolean.FALSE.equals(snapshot.getBoolean("enabled"))) {
+                        creditBalance = 0;
+                        setAutoReply(false);
+                        postStatus("This account has been disabled by admin.");
+                        return;
+                    }
+                    Long credits = snapshot.getLong("credits");
+                    creditBalance = credits == null ? 0 : credits.intValue();
+                    updateAccountLabel();
+                    postStatus(creditBalance + " app credits available.");
+                });
+    }
+
+    private List<Map<String, String>> safeHistoryList(JSONArray input) {
+        List<Map<String, String>> output = new ArrayList<>();
         if (input == null) return output;
         for (int index = Math.max(0, input.length() - 14); index < input.length(); index++) {
             JSONObject item = input.optJSONObject(index);
             if (item == null) continue;
             String value = item.optString("t").trim();
             if (value.isEmpty()) continue;
-            JSONObject entry = new JSONObject();
-            try {
-                entry.put("r", "assistant".equals(item.optString("r")) ? "assistant" : "user");
-                entry.put("t", value.substring(0, Math.min(600, value.length())));
-                output.put(entry);
-            } catch (JSONException ignored) {
-                // JSON primitives used here cannot fail serialization.
-            }
+            Map<String, String> entry = new HashMap<>();
+            entry.put("r", "assistant".equals(item.optString("r")) ? "assistant" : "user");
+            entry.put("t", value.substring(0, Math.min(600, value.length())));
+            output.add(entry);
         }
         return output;
     }
@@ -507,126 +544,6 @@ public final class FloatingChatService extends Service {
                 + JSONObject.quote(reply) + "," + autoSend + "," + slowTyping + ","
                 + delay + "," + typingSpeedMs + ")";
         webView.post(() -> webView.evaluateJavascript(script, null));
-    }
-
-    private void connectWorker() {
-        String endpoint = normalizeWorkerUrl(workerUrlInput.getText().toString());
-        String password = passwordInput.getText().toString();
-        if (endpoint == null) {
-            setStatus("Enter a valid HTTPS *.workers.dev URL.");
-            return;
-        }
-        if (password.isEmpty()) {
-            setStatus("Enter your Worker access password.");
-            return;
-        }
-        workerUrl = endpoint;
-        connectButton.setEnabled(false);
-        connectButton.setText("Connecting…");
-        network.execute(() -> {
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("type", "login");
-                payload.put("password", password);
-                JSONObject response = postWorker(endpoint, payload);
-                String token = response.optString("sessionToken");
-                long expiry = response.optLong("expiresIn");
-                if (token.isEmpty() || expiry <= 0) throw new WorkerException("Worker returned an invalid session.");
-                sessionToken = token;
-                sessionExpiresAt = System.currentTimeMillis() + expiry * 1000;
-                preferences.edit().putString("worker_url", endpoint).apply();
-                workerUrlInput.post(() -> {
-                    passwordInput.setText("");
-                    connectButton.setText("Worker connected");
-                    connectButton.setEnabled(true);
-                    setStatus("Worker connected. Enable Auto Reply when ready.");
-                });
-            } catch (Exception exception) {
-                workerUrlInput.post(() -> {
-                    connectButton.setText("Connect Worker");
-                    connectButton.setEnabled(true);
-                    setStatus("Worker sign-in failed: " + safeMessage(exception));
-                });
-            }
-        });
-    }
-
-    private void testWorker() {
-        if (sessionToken.isEmpty() || System.currentTimeMillis() >= sessionExpiresAt) {
-            setStatus("Connect your Worker first.");
-            return;
-        }
-        network.execute(() -> {
-            try {
-                JSONObject request = new JSONObject();
-                request.put("type", "cat");
-                request.put("source", "twostrangers");
-                request.put("sessionToken", sessionToken);
-                request.put("history", new JSONArray());
-                request.put("firstAutoReply", false);
-                request.put("said", "Hi");
-                String reply = postWorker(workerUrl, request).optString("reply").trim();
-                if (reply.isEmpty()) throw new WorkerException("Worker returned an empty reply.");
-                postStatus("Worker test succeeded: " + reply);
-            } catch (Exception exception) {
-                postStatus("Worker test failed: " + safeMessage(exception));
-            }
-        });
-    }
-
-    private JSONObject postWorker(String endpoint, JSONObject payload) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(30000);
-        connection.setInstanceFollowRedirects(false);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        try {
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            int status = connection.getResponseCode();
-            InputStream stream = status >= 200 && status < 300
-                    ? connection.getInputStream() : connection.getErrorStream();
-            StringBuilder body = new StringBuilder();
-            if (stream != null) {
-                try (BufferedReader reader = new BufferedReader(
-                        new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) body.append(line);
-                }
-            }
-            JSONObject result;
-            try {
-                result = new JSONObject(body.toString());
-            } catch (JSONException exception) {
-                throw new WorkerException("Worker returned an invalid response.");
-            }
-            if (status < 200 || status >= 300 || result.has("error")) {
-                throw new WorkerException(result.optString("error", "Worker returned HTTP " + status + "."));
-            }
-            return result;
-        } finally {
-            connection.disconnect();
-        }
-    }
-
-    private String normalizeWorkerUrl(String input) {
-        try {
-            Uri uri = Uri.parse(input.trim());
-            String host = uri.getHost();
-            if (!"https".equals(uri.getScheme()) || host == null
-                    || !host.toLowerCase(java.util.Locale.ROOT).endsWith(".workers.dev")
-                    || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
-                    || (uri.getPort() != -1 && uri.getPort() != 443)
-                    || (uri.getPath() != null && !uri.getPath().isEmpty() && !"/".equals(uri.getPath()))) {
-                return null;
-            }
-            return "https://" + host.toLowerCase(java.util.Locale.ROOT);
-        } catch (RuntimeException exception) {
-            return null;
-        }
     }
 
     private void injectObserver() {
@@ -644,9 +561,12 @@ public final class FloatingChatService extends Service {
     }
 
     private void setAutoReply(boolean enabled) {
-        if (enabled && (sessionToken.isEmpty() || System.currentTimeMillis() >= sessionExpiresAt)) {
+        if (enabled && FirebaseAuth.getInstance().getCurrentUser() == null) {
             enabled = false;
-            setStatus("Connect your Worker before enabling Auto Reply.");
+            setStatus("Sign in with Google before enabling Auto Reply.");
+        } else if (enabled && creditBalance <= 0) {
+            enabled = false;
+            setStatus("No credits remain. Request more from admin.");
         } else if (enabled && !bridgeAvailable) {
             enabled = false;
             setStatus("Update Android System WebView to use the secure bridge.");
@@ -817,21 +737,6 @@ public final class FloatingChatService extends Service {
         return button;
     }
 
-    private EditText editText(String hint, boolean password) {
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setTextSize(13);
-        input.setHint(hint);
-        input.setPadding(dp(10), 0, dp(10), 0);
-        input.setTextColor(0xFF26243B);
-        input.setHintTextColor(0xFF9997A8);
-        input.setBackground(background(0xFFF8F7FC, dp(12), 0));
-        input.setInputType(password
-                ? android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                : android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        return input;
-    }
-
     private TextView text(String value, float size, int color, boolean bold) {
         TextView view = new TextView(this);
         view.setText(value);
@@ -900,16 +805,6 @@ public final class FloatingChatService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null) {
-            String token = intent.getStringExtra("worker_session_token");
-            long expiry = intent.getLongExtra("worker_session_expiry", 0L);
-            if (token != null && !token.isEmpty() && expiry > System.currentTimeMillis()) {
-                sessionToken = token;
-                sessionExpiresAt = expiry;
-                if (connectButton != null) connectButton.setText("Worker connected");
-                postStatus("Worker session connected.");
-            }
-        }
         return START_NOT_STICKY;
     }
 
@@ -928,13 +823,7 @@ public final class FloatingChatService extends Service {
             webView.destroy();
         }
         network.shutdownNow();
-        sessionToken = "";
+        if (accountListener != null) accountListener.remove();
         super.onDestroy();
-    }
-
-    private static final class WorkerException extends Exception {
-        WorkerException(String message) {
-            super(message);
-        }
     }
 }

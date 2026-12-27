@@ -1,6 +1,6 @@
 # CSM AI Chat for Android
 
-This Android app opens the supported chat site in its own browser view and adds a draggable AI menu over the page. It uses the same Cloudflare Worker request contract as the Chrome extension.
+The app opens the supported chat site in its own browser view and adds a draggable AI menu. Users sign in with Google. Firebase authenticates accounts, stores app-credit balances and requests, and enforces admin-only operations. The Worker URL and access password are held by Firebase Cloud Functions, not the APK; the app invokes the authenticated Firebase backend.
 
 ## Build
 
@@ -11,22 +11,64 @@ cd android-app
 gradle assembleDebug
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions builds this APK on pushes and pull requests affecting `android-app/`; download it from the workflow run's artifacts. Debug APKs are for testing and are not Play Store release builds.
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions builds this APK on pushes and pull requests affecting `android-app/`; download it from the workflow run's artifacts. Debug APKs are for testing and are not Play Store release builds. For Google sign-in to work, configure the Firebase Android values and Google Web client ID as repository Actions secrets; without them the APK shows a setup notice.
+
+For a local build, provide the same four Firebase client values in the environment before running Gradle:
+
+```sh
+export FIREBASE_API_KEY="..."
+export FIREBASE_APP_ID="..."
+export FIREBASE_PROJECT_ID="..."
+export GOOGLE_WEB_CLIENT_ID="..."
+gradle assembleDebug
+```
+
+## Firebase and GitHub setup
+
+Create the Firebase project and Android app (`com.dearsamiya.mychat`), enable **Authentication → Google**, create a Firestore database, and register the app signing certificate SHA-1 in Firebase/Google Cloud. Google sign-in also requires an OAuth Web client ID. For APKs built by GitHub Actions, use a stable app signing keystore so its SHA-1 remains registered between builds:
+
+```sh
+keytool -genkeypair -v -keystore csm-ai-signing.jks -keyalg RSA -keysize 2048 -validity 10000 -alias csm-ai-chat
+keytool -list -v -keystore csm-ai-signing.jks -alias csm-ai-chat
+base64 -w0 csm-ai-signing.jks
+```
+
+Register the keystore's SHA-1 fingerprint in Firebase/Google Cloud. Enable billing for Cloud Functions (Blaze plan) and create a service account with permission to deploy Firebase Functions, Firestore rules, and Secret Manager secrets.
+
+Add these **GitHub repository Actions secrets**:
+
+| Secret | Value |
+| --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | The deploy service account JSON |
+| `FIREBASE_PROJECT_ID` | Firebase/GCP project ID |
+| `FIREBASE_API_KEY` | Firebase Android app API key |
+| `FIREBASE_APP_ID` | Firebase Android app ID |
+| `GOOGLE_WEB_CLIENT_ID` | OAuth Web client ID for Google sign-in |
+| `WORKER_URL` | HTTPS URL of the existing Cloudflare Worker |
+| `WORKER_PASSWORD` | The Worker's server-side access password |
+| `ANDROID_KEYSTORE_BASE64` | Base64 output of the stable app signing keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Signing key alias (for example `csm-ai-chat`) |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+
+Push or manually run **Deploy Firebase backend** after saving these secrets. It deploys Firestore rules and Cloud Functions, and stores the Worker credentials in Firebase Secret Manager. The APK build workflow injects the public Firebase client configuration at build time. Never put the service-account JSON or Worker password in source code or the APK.
+
+The configured admin is `csm.mohasin@gmail.com`. Automatic initial 1,000-credit grants are on by default and can be toggled from the admin panel. Admins can review one pending request per user (approval adds 1,000 credits), adjust credits, enable/disable users, and inspect recent activity. Turning off automatic grants does not alter credits for existing accounts. AI usage is charged at one app credit per four Unicode characters of sent and returned text. The backend reserves against each user's available balance, caps the reply to the affordable length, and reconciles the final charge after a successful reply.
 
 ## Set up and use
 
-1. Install the debug APK and open the app. The supported chat site loads in the app.
-2. Tap the floating star to open the settings panel.
-3. Enter the HTTPS `*.workers.dev` URL and access password for your Worker, then connect and test it.
-4. Start a chat on the page, then enable **Auto Reply**. Auto Reply starts off and only handles new incoming messages.
+1. Install the debug APK and open the app. The supported chat site loads after sign-in.
+2. Sign in with Google, then start a chat and open the floating-star settings.
+3. Enable **Auto Reply** to handle new incoming messages. Auto Reply starts off.
+4. When credits reach zero, request another 1,000 credits and wait for admin approval.
 5. **Send replies automatically** is off by default; enable it only if you want replies sent without reviewing them first.
 
 ## Floating window and About
 
-Tap **Minimize** in the app header (or press Home / leave the chat) and allow **Display over other apps** when Android asks. After granting that permission once, leaving the chat automatically keeps the full chat browser running in a compact floating window above other apps while its foreground notification is active. Drag the title bar to move it, use the lower-right corner to resize, **□** to maximize/restore, and **—** to minimize to a draggable bubble. Tap the bubble to restore the browser; **×** closes floating mode. The floating controls include Worker settings, Auto Reply, reply delay, a 25–1000 ms per-character typing-speed range, reply-length limit, typing animation, and manual/automatic send.
+Tap **Minimize** in the app header (or press Home / leave the chat) and allow **Display over other apps** when Android asks. After granting that permission once, leaving the chat automatically keeps the full chat browser running in a compact floating window above other apps while its foreground notification is active. Drag the title bar to move it, use the lower-right corner to resize, **□** to maximize/restore, and **—** to minimize to a draggable bubble. Tap the bubble to restore the browser; **×** closes floating mode. Floating controls include Auto Reply, reply delay, typing speed, reply-length limit, typing animation, and manual/automatic send. The account/admin control button opens the full app.
 
 The app header credits **dearsamiya**. The **About** page links to the developer profile and project/contact page on GitHub; no personal email address is published by this app.
 
-The app only allows the chat domains already used by the extension. It uses an origin-restricted Android WebView message listener and does not expose the Worker session token to page JavaScript. The password is sent to the Worker for sign-in and is not saved; the session token stays in memory and is cleared when the app closes. Chat text and recent context are sent to the configured Worker when a reply is requested.
+The app only allows the chat domains already used by the extension. It uses an origin-restricted Android WebView message listener. Firebase validates the user and enforces credits server-side before sending chat text and recent context to the Worker. Worker credentials and credit balances are never trusted to the Android client.
 
 Site markup, account state, or site rules may change and prevent detection or sending; verify the flow in a test chat before relying on it. If the secure WebView bridge is unavailable, update Android System WebView rather than enabling an unrestricted JavaScript bridge.
