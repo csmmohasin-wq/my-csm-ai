@@ -104,7 +104,9 @@
     composer.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  async function applyReply(chatId, messageId, reply, autoSend, slowTyping, replyDelayMs) {
+  async function applyReply(
+    chatId, messageId, reply, autoSend, slowTyping, replyDelayMs, typingSpeedMs
+  ) {
     try {
       if (!currentPageMatches(chatId, messageId)) {
         throw new Error("Chat changed; the reply was not inserted.");
@@ -126,7 +128,7 @@
           throw new Error("Chat changed; typing was stopped.");
         }
         setComposerValue(composer, reply.slice(0, index + 1));
-        if (slowTyping) await new Promise(resolve => setTimeout(resolve, 28));
+        if (slowTyping) await new Promise(resolve => setTimeout(resolve, typingSpeedMs));
       }
       if (!autoSend) {
         window.CsmNative.postMessage(JSON.stringify({

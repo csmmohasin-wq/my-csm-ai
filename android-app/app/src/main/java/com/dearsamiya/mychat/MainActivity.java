@@ -61,8 +61,10 @@ public final class MainActivity extends Activity {
     private static final String KEY_SLOW_TYPING = "slow_typing";
     private static final String KEY_REPLY_DELAY = "reply_delay";
     private static final String KEY_MAX_REPLY_LENGTH = "max_reply_length";
+    private static final String KEY_TYPING_SPEED_MS = "typing_speed_ms";
     private static final int DEFAULT_REPLY_DELAY_MS = 900;
     private static final int DEFAULT_MAX_REPLY_LENGTH = 500;
+    private static final int DEFAULT_TYPING_SPEED_MS = 70;
     private static final String[] ALLOWED_HOSTS = {
             "twostrangers.bd", "www.twostrangers.bd",
             "twostrengersbd.com", "www.twostrengersbd.com"
@@ -88,8 +90,10 @@ public final class MainActivity extends Activity {
     private volatile boolean slowTypingEnabled;
     private int replyDelayMs = DEFAULT_REPLY_DELAY_MS;
     private int maxReplyLength = DEFAULT_MAX_REPLY_LENGTH;
+    private int typingSpeedMs = DEFAULT_TYPING_SPEED_MS;
     private boolean bridgeAvailable;
     private boolean pendingOverlayLaunch;
+    private boolean suppressAutoFloat;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -100,6 +104,7 @@ public final class MainActivity extends Activity {
         slowTypingEnabled = preferences.getBoolean(KEY_SLOW_TYPING, true);
         replyDelayMs = preferences.getInt(KEY_REPLY_DELAY, DEFAULT_REPLY_DELAY_MS);
         maxReplyLength = preferences.getInt(KEY_MAX_REPLY_LENGTH, DEFAULT_MAX_REPLY_LENGTH);
+        typingSpeedMs = preferences.getInt(KEY_TYPING_SPEED_MS, DEFAULT_TYPING_SPEED_MS);
         buildBrowser();
         loadChatPage();
     }
@@ -190,11 +195,11 @@ public final class MainActivity extends Activity {
         titleGroup.addView(statusView);
         bar.addView(titleGroup, new LinearLayout.LayoutParams(0, -2, 1));
 
-        Button floating = actionButton("Window", false);
+        Button floating = actionButton("Minimize", false);
         floating.setTextSize(12);
         floating.setPadding(dp(8), 0, dp(8), 0);
         bar.addView(floating, new LinearLayout.LayoutParams(-2, dp(40)));
-        floating.setOnClickListener(view -> openFloatingWindow());
+        floating.setOnClickListener(view -> minimizeToFloatingWindow());
 
         Button about = actionButton("About", false);
         about.setTextSize(12);
@@ -377,7 +382,7 @@ public final class MainActivity extends Activity {
                 + JSONObject.quote(messageId) + ","
                 + JSONObject.quote(reply.substring(0, Math.min(reply.length(), maxReplyLength))) + ","
                 + autoSendEnabled + "," + slowTypingEnabled + ","
-                + replyDelayMs + ")";
+                + replyDelayMs + "," + typingSpeedMs + ")";
         webView.evaluateJavascript(script, null);
         setStatus("AI reply received. Preparing it in the chat…");
     }
@@ -529,6 +534,12 @@ public final class MainActivity extends Activity {
                     replyDelayMs = progress * 100;
                     preferences.edit().putInt(KEY_REPLY_DELAY, replyDelayMs).apply();
                 }, 50);
+        addSlider(sheet, "Typing speed (fast → slow)", "ms / character",
+                Math.max(0, (typingSpeedMs - 25) / 5),
+                progress -> {
+                    typingSpeedMs = 25 + progress * 5;
+                    preferences.edit().putInt(KEY_TYPING_SPEED_MS, typingSpeedMs).apply();
+                }, 195);
         addSlider(sheet, "Maximum reply length", "characters",
                 Math.max(0, (maxReplyLength - 100) / 25),
                 progress -> {
@@ -596,9 +607,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void openFloatingWindow() {
+    private void minimizeToFloatingWindow() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             pendingOverlayLaunch = true;
+            suppressAutoFloat = true;
             setStatus("Allow Display over other apps to use the floating window.");
             Intent permissionIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:" + getPackageName()));
@@ -606,6 +618,8 @@ public final class MainActivity extends Activity {
             return;
         }
         startFloatingService();
+        suppressAutoFloat = true;
+        moveTaskToBack(true);
     }
 
     private void startFloatingService() {
@@ -626,10 +640,36 @@ public final class MainActivity extends Activity {
         if (requestCode == 401 && pendingOverlayLaunch) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
                 startFloatingService();
+                moveTaskToBack(true);
             } else {
                 pendingOverlayLaunch = false;
+                suppressAutoFloat = false;
                 setStatus("Floating window permission was not granted.");
             }
+        }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (suppressAutoFloat || pendingOverlayLaunch || webView == null
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this))) {
+            return;
+        }
+        String currentUrl = webView.getUrl();
+        if (currentUrl != null && isAllowedSite(Uri.parse(currentUrl))) {
+            startFloatingService();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        suppressAutoFloat = false;
+        if (preferences != null) {
+            replyDelayMs = preferences.getInt(KEY_REPLY_DELAY, DEFAULT_REPLY_DELAY_MS);
+            maxReplyLength = preferences.getInt(KEY_MAX_REPLY_LENGTH, DEFAULT_MAX_REPLY_LENGTH);
+            typingSpeedMs = preferences.getInt(KEY_TYPING_SPEED_MS, DEFAULT_TYPING_SPEED_MS);
         }
     }
 
@@ -683,6 +723,7 @@ public final class MainActivity extends Activity {
 
     private void openExternal(String url) {
         try {
+            suppressAutoFloat = true;
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (android.content.ActivityNotFoundException exception) {
             setStatus("Could not open the link on this device.");
@@ -848,8 +889,14 @@ public final class MainActivity extends Activity {
         slider.setProgress(Math.max(0, Math.min(max, initialProgress)));
         panel.addView(slider);
         Runnable updateValue = () -> {
-            int amount = title.startsWith("Reply") ? slider.getProgress() * 100
-                    : 100 + slider.getProgress() * 25;
+            int amount;
+            if (title.startsWith("Reply start")) {
+                amount = slider.getProgress() * 100;
+            } else if (title.startsWith("Typing speed")) {
+                amount = 25 + slider.getProgress() * 5;
+            } else {
+                amount = 100 + slider.getProgress() * 25;
+            }
             value.setText(amount + " " + unit);
         };
         updateValue.run();
@@ -932,7 +979,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) webView.goBack();
-        else super.onBackPressed();
+        else minimizeToFloatingWindow();
     }
 
     @Override

@@ -86,6 +86,7 @@ public final class FloatingChatService extends Service {
     private volatile boolean autoReply;
     private volatile boolean autoSend;
     private volatile boolean slowTyping;
+    private volatile int typingSpeedMs = 70;
     private boolean bridgeAvailable;
     private boolean minimized;
     private boolean maximized;
@@ -103,6 +104,7 @@ public final class FloatingChatService extends Service {
         workerUrl = preferences.getString("worker_url", "");
         autoSend = preferences.getBoolean("auto_send", false);
         slowTyping = preferences.getBoolean("slow_typing", true);
+        typingSpeedMs = preferences.getInt("typing_speed_ms", 70);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             stopSelf();
             return;
@@ -301,6 +303,7 @@ public final class FloatingChatService extends Service {
 
         addSlider(panel, "Reply start delay", preferences.getInt("reply_delay", 900) / 100,
                 50, false);
+        addTypingSpeedSlider(panel, preferences.getInt("typing_speed_ms", 70));
         addSlider(panel, "Maximum reply length",
                 Math.max(0, (preferences.getInt("max_reply_length", 500) - 100) / 25),
                 16, true);
@@ -406,6 +409,27 @@ public final class FloatingChatService extends Service {
         });
     }
 
+    private void addTypingSpeedSlider(LinearLayout panel, int initialSpeed) {
+        panel.addView(text("Typing speed (fast → slow)", 12, 0xFF55536A, true));
+        TextView label = text(initialSpeed + " ms / character", 12, 0xFF514493, true);
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(195);
+        seek.setProgress(Math.max(0, Math.min(195, (initialSpeed - 25) / 5)));
+        panel.addView(seek);
+        panel.addView(label);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                typingSpeedMs = 25 + progress * 5;
+                label.setText(typingSpeedMs + " ms / character");
+                preferences.edit().putInt("typing_speed_ms", typingSpeedMs).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+    }
+
     private void handlePageMessage(WebMessageCompat message) {
         try {
             JSONObject data = new JSONObject(message.getData());
@@ -480,7 +504,8 @@ public final class FloatingChatService extends Service {
     private void postToPage(String chatId, String messageId, String reply, int delay) {
         String script = "window.CSMChat && window.CSMChat.applyReply("
                 + JSONObject.quote(chatId) + "," + JSONObject.quote(messageId) + ","
-                + JSONObject.quote(reply) + "," + autoSend + "," + slowTyping + "," + delay + ")";
+                + JSONObject.quote(reply) + "," + autoSend + "," + slowTyping + ","
+                + delay + "," + typingSpeedMs + ")";
         webView.post(() -> webView.evaluateJavascript(script, null));
     }
 

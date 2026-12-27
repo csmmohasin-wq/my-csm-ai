@@ -23,7 +23,7 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. GitHub 
 
 ## Floating window and About
 
-Tap **Window** in the app header and allow **Display over other apps** when Android asks. The compact floating browser stays above other apps while its foreground notification is active. Drag the title bar to move it, use the lower-right corner to resize, **□** to maximize/restore, and **—** to minimize to a draggable bubble. Tap the bubble to restore the browser; **×** closes floating mode. The floating controls include Worker settings, Auto Reply, reply delay, reply-length limit, typing animation, and manual/automatic send.
+Tap **Minimize** in the app header (or press Home / leave the chat) and allow **Display over other apps** when Android asks. After granting that permission once, leaving the chat automatically keeps the full chat browser running in a compact floating window above other apps while its foreground notification is active. Drag the title bar to move it, use the lower-right corner to resize, **□** to maximize/restore, and **—** to minimize to a draggable bubble. Tap the bubble to restore the browser; **×** closes floating mode. The floating controls include Worker settings, Auto Reply, reply delay, a 25–1000 ms per-character typing-speed range, reply-length limit, typing animation, and manual/automatic send.
 
 The app header credits **dearsamiya**. The **About** page links to the developer profile and project/contact page on GitHub; no personal email address is published by this app.
 
